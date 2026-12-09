@@ -107,9 +107,65 @@ def three_stage_plan(sigmas, lowres_scale, midres_scale, mid_steps, high_steps):
     return stages
 
 
+def _split_noise_mask(latent_image, native_mask):
+    """Validate the latent's noise_mask; returns (normalized video mask or None, sampler mask or None).
+
+    The sampler mask is handed unchanged to ComfyUI's denoise_mask path when native_mask
+    is set, exactly as a plain sampler would receive it; a nested (video, audio, ...) mask
+    is accepted only there. The video part is also normalized for the transition lift.
+    """
+    raw = latent_image.get("noise_mask")
+    if raw is None:
+        return _validate_latent_input(latent_image), None
+    if getattr(raw, "is_nested", False):
+        if not native_mask:
+            raise ValueError("SelfLift: a nested (video + audio) noise_mask needs the MiniMax H3 sampler")
+        parts = raw.unbind()
+        for part in parts[1:]:
+            if not torch.isfinite(part).all():
+                raise ValueError("SelfLift: noise_mask must be finite")
+        video_mask = _validate_latent_input({**latent_image, "noise_mask": parts[0]})
+    else:
+        video_mask = _validate_latent_input(latent_image)
+    return video_mask, (raw if native_mask else None)
+
+
+def _native_resume(stage_model, anchor, state_streams, sigma, nested):
+    """latent_image and noise for a stage that resumes from a mid-schedule state under a mask.
+
+    ComfyUI's denoise_mask path uses latent_image as the clean keep-region anchor, and
+    starts the sampler at noise_scaling(sigma, noise, process_latent_in(latent_image)).
+    Keeping latent_image the clean anchor and solving that (affine) scaling for the noise
+    starts the sampler exactly at the resume state. In the keep region the solved noise is
+    the noise that region already carries, so it matches an uninterrupted masked run.
+    """
+    inner = stage_model.model
+    model_sampling = stage_model.get_model_object("model_sampling")
+    previous_shapes = getattr(inner, "latent_shapes", None)
+    if nested:  # the packed-stream scaling (H3 audio_scale) applies only while latent_shapes is set
+        inner.latent_shapes = [tuple(s.shape) for s in state_streams]
+    try:
+        clean_streams = [s.to(torch.float32) for s in _streams(anchor)[0]]
+        anchor_in = _pack(clean_streams, nested)
+        if any(torch.count_nonzero(s) > 0 for s in clean_streams):  # as the sampler: an empty latent is not shifted
+            anchor_in = inner.process_latent_in(anchor_in)
+    finally:
+        inner.latent_shapes = previous_shapes
+    anchor_streams, _ = _streams(anchor_in)
+    noise_streams = []
+    for state, clean in zip(state_streams, anchor_streams):
+        state = state.to(torch.float32)
+        clean = clean.to(state)
+        offset = model_sampling.noise_scaling(sigma, torch.zeros_like(state), clean)
+        gain = model_sampling.noise_scaling(sigma, torch.ones_like(state), torch.zeros_like(state))
+        noise_streams.append((state - offset) / gain)
+    return anchor, _pack(noise_streams, nested)
+
+
 def multistage_sample(model, positive, negative, vae, latent_image, sampler, sigmas, seed, cfg,
                       stages, rho, w_min, w_max, latent_upsample, latent_lifter=None,
-                      highres_tiling=False, model_hires=None, audio_renoise=False, cfg_hires=None):
+                      highres_tiling=False, model_hires=None, audio_renoise=False, cfg_hires=None,
+                      native_mask=False):
     """Run the sampling schedule in consecutive resolution stages.
 
     stages: [(spatial_scale, steps), ...] relative to the latent_image size; the last
@@ -119,6 +175,10 @@ def multistage_sample(model, positive, negative, vae, latent_image, sampler, sig
     and completes the Euler interval without another evaluation, preserving NFE.
     Stage 1 runs `model` at `cfg`; later stages run `model_hires` (if given) at
     `cfg_hires` (if given, else `cfg`).
+
+    native_mask: hand the noise_mask to ComfyUI's denoise_mask path in every stage, as
+    a plain sampler would (the model's own inpaint handling applies, e.g. H3's per-token
+    timesteps and audio masks). Otherwise the keep region is pinned by a post-CFG x0 blend.
     """
     stage_steps = [n for _, n in stages]
     _validate_schedule(sigmas, stage_steps)
@@ -131,7 +191,7 @@ def multistage_sample(model, positive, negative, vae, latent_image, sampler, sig
         raise ValueError("SelfLift: rho must be between 0 and 1")
     if not 0.0 <= w_min <= w_max <= 1.0:
         raise ValueError("SelfLift: weights must satisfy 0 <= w_min <= w_max <= 1")
-    noise_mask = _validate_latent_input(latent_image)
+    noise_mask, sampler_mask = _split_noise_mask(latent_image, native_mask)
     if highres_tiling and noise_mask is not None:
         raise ValueError("SelfLift: noise_mask is not compatible with highres_tiling")
 
@@ -163,7 +223,7 @@ def multistage_sample(model, positive, negative, vae, latent_image, sampler, sig
                  rho, w_min, w_max,
                  "skipped" if rho == 1.0 and w_min == 1.0 else "external" if latent_lifter is not None else latent_upsample,
                  rho > 0.0 and w_max > 0.0, cfg, cfg if cfg_hires is None else cfg_hires,
-                 "none" if noise_mask is None else f"{tuple(noise_mask.shape)}",
+                 "none" if noise_mask is None else f"{tuple(noise_mask.shape)} ({'native' if sampler_mask is not None else 'post-CFG pin'})",
                  "custom" if model_hires is not None else "same")
 
     device = comfy.model_management.intermediate_device()
@@ -200,7 +260,7 @@ def multistage_sample(model, positive, negative, vae, latent_image, sampler, sig
         # pin the unmasked region to the clean anchor via a post-CFG x0 blend;
         # ComfyUI's denoise_mask path is unusable here: the resume latent of a later
         # stage deliberately carries noise, which would contaminate its anchor
-        if m is None:
+        if m is None or sampler_mask is not None:
             return base
         patched = base.clone()
         if nested:
@@ -282,6 +342,7 @@ def multistage_sample(model, positive, negative, vae, latent_image, sampler, sig
         sampled = comfy.samplers.sample(stage_model, stage_noise, stage_positive, stage_negative, stage_cfg,
                                         stage_model.load_device, sampler, sigmas[start:end + 1],
                                         stage_model.model_options, latent_image=stage_latent,
+                                        denoise_mask=sampler_mask,
                                         callback=stage_callback, disable_pbar=disable_pbar, seed=seed)
         if evaluations != steps:
             raise RuntimeError(f"SelfLift: expected {steps} {names[i]} callbacks, received {evaluations}; check sampler wrappers")
@@ -355,10 +416,17 @@ def multistage_sample(model, positive, negative, vae, latent_image, sampler, sig
                               for n, x0 in zip(noise_streams[1:], audio_x0)]
         next_streams = [_euler_step(video_state, z0_high, sigma_k, sigma_next)] + auxiliary_next
         del z0_high, video_noise, video_state, auxiliary_next, noise_streams, audio_x0
-        resume_streams = [model_sampling.inverse_noise_scaling(sigma_next, s) for s in next_streams]
-        stage_latent = model.model.process_latent_out(_pack(resume_streams, nested))
-        stage_noise = _pack([torch.zeros_like(s) for s in resume_streams], nested)
-        del next_streams, resume_streams
+        if sampler_mask is not None:
+            # the clean anchor stays latent_image so the keep region is not contaminated
+            # by the resume state's noise; the solved noise starts the sampler at that state
+            next_anchor = _pack([resize_video(source_video, next_hw)] + audio_streams, nested)
+            stage_latent, stage_noise = _native_resume(hires_base, next_anchor, next_streams, sigma_next, nested)
+            del next_anchor, next_streams
+        else:
+            resume_streams = [model_sampling.inverse_noise_scaling(sigma_next, s) for s in next_streams]
+            stage_latent = model.model.process_latent_out(_pack(resume_streams, nested))
+            stage_noise = _pack([torch.zeros_like(s) for s in resume_streams], nested)
+            del next_streams, resume_streams
         transition_timer.mark("renoise")
         transition_timer.finish()
         log_memory(f"{label} end", model.load_device)
@@ -486,7 +554,8 @@ class SelfLift3StageH3Sampler:
         return (multistage_sample(model, positive, negative, vae, latent_image, sampler, sigmas, seed, cfg,
                                   stages, rho, w_min, w_max, "nearest", latent_lifter=lifter,
                                   highres_tiling=highres_tiling, model_hires=model_hires,
-                                  audio_renoise=audio_renoise, cfg_hires=None if cfg_hires < 0 else cfg_hires),)
+                                  audio_renoise=audio_renoise, cfg_hires=None if cfg_hires < 0 else cfg_hires,
+                                  native_mask=True),)
 
 
 NODE_CLASS_MAPPINGS = {
