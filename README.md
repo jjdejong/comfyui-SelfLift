@@ -44,6 +44,7 @@ Runs one schedule in three resolution stages, low → mid → target, with a Sel
 - `mid_steps=0` runs two-stage SelfLift, identical to the progressive sampler with `transition_step` = total − `high_steps`. `mid_steps=high_steps=0` runs ordinary sampling at the target size.
 - Any sampler works, and all stages share it. Multistep history restarts at each stage, as in split-sigma workflows. For a pure VAE decode → resize → re-encode lift, set `rho=1`, `w_min=1` and `w_max=1`.
 - H3 `audio_renoise` (default off): at each transition, the audio's clean prediction gets fresh noise at the next stage's sigma, as in a manual split-sigma flow that re-noises the whole AV latent. Off continues the audio's own sampling path. The video stream is identical either way.
+- Image `upscaler_model` (default `none`): a [SesquiLSR](https://github.com/LoganBooker/SesquiLSR) learned latent upscaler replaces `latent_upsample` for the direct lift. It needs the SesquiLSR custom node installed; the list shows SesquiLSR checkpoints from its `models` folder and from `models/latent_upscale_models` (other latent upscalers, such as the H3 or LTX ones, are not listed). Choose the checkpoint for the model's latent space: `Wan21` for Krea 2 / Qwen Image, `Flux` for Flux / Z-Image, `Flux2` for Flux 2. Jumps above 2× run in several passes. `rho` still blends toward the VAE anchor: `rho=0` is the pure learned lift, and `rho=w_min=w_max=1` skips the upscaler. On a Krea 2 / Qwen VAE round-trip test it came within about 1.3 dB PSNR of the VAE decode → lanczos → encode lift, against 11–15 dB lower for nearest or bilinear latent interpolation, without a VAE decode and encode.
 - `rho`/`w_min`/`w_max` and the upscaler settings apply to both transitions. `model_hires`, `cfg_hires` (default 1.0 for a turbo `model_hires`; −1 = same as `cfg`) and `highres_tiling` apply to the mid and high stages.
 
 ## H3 Temporal State Transport (TST)
@@ -98,6 +99,7 @@ A controlled single-seed H3 run found: clean native baseline and clean pure pixe
 
 - SelfLift paper: [SelfLift: Accelerating Few-Step Diffusion via Self-Recovering Resolution Transition](https://arxiv.org/abs/2609.02036)
 - TST paper and code: [Temporal State Transport in Video Generation](https://arxiv.org/abs/2609.08505), [lytang63/temporal-state-transport](https://github.com/lytang63/temporal-state-transport)
+- Optional image latent upscaler: [LoganBooker/SesquiLSR](https://github.com/LoganBooker/SesquiLSR) (MIT)
 - Optional MiniMax H3 latent upscaler checkpoint and download: [LBH-123-AI/Minimax_h3_latent_Upscaler](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)
 - Original ComfyUI integration and inference implementation: [LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler](https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler)
 

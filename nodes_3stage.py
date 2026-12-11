@@ -23,6 +23,7 @@ import latent_preview
 
 from . import selflift
 from . import h3_upscaler
+from . import sesqui_upscaler
 from . import h3_tiling
 from .diagnostics import log_memory
 from .nodes import (_StageTimer, _upscaler_input, _streams, _pack, _validate_latent_input,
@@ -476,10 +477,11 @@ class SelfLift3StageImageSampler:
             "rho": ("FLOAT", {"default": 0.3, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Fraction of locations corrected toward the pixel-VAE anchor at each transition. Paper: 0.4 for FLUX.2-Klein, 0.3 for Z-Image-Turbo."}),
             "w_min": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.05}),
             "w_max": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05}),
-            "latent_upsample": (["nearest", "bilinear"], {"default": "nearest", "tooltip": "Interpolation for the direct latent lift (paper: nearest)."}),
+            "latent_upsample": (["nearest", "bilinear"], {"default": "nearest", "tooltip": "Interpolation for the direct latent lift (paper: nearest). Ignored when upscaler_model is set."}),
         }, "optional": {
             "model_hires": _MODEL_HIRES,
             "cfg_hires": _CFG_HIRES,
+            "upscaler_model": (["none"] + sesqui_upscaler.list_models(), {"default": "none", "tooltip": "SesquiLSR learned latent upscaler for the direct lift (needs the SesquiLSR custom node; lists SesquiLSR checkpoints from its models folder and models/latent_upscale_models). Pick the one trained for this model's latent space: Wan21 for Krea 2 / Qwen Image, Flux for Flux / Z-Image, Flux2 for Flux 2. It replaces latent_upsample; rho then blends toward the VAE anchor, so rho=0 is the pure learned lift and rho=w_min=w_max=1 skips the upscaler."}),
         }}
 
     RETURN_TYPES = ("LATENT",)
@@ -488,14 +490,20 @@ class SelfLift3StageImageSampler:
 
     def sample(self, model, positive, negative, vae, latent_image, sampler, sigmas, seed, cfg,
                lowres_scale, midres_scale, mid_steps, high_steps, rho, w_min, w_max, latent_upsample, model_hires=None,
-               cfg_hires=1.0):
+               cfg_hires=1.0, upscaler_model="none"):
         _validate_sigmas(sigmas)
         if sigmas.numel() < 2:
             return (latent_image,)
         stages = three_stage_plan(sigmas, lowres_scale, midres_scale, mid_steps, high_steps)
+        lifter = None
+        if upscaler_model != "none" and len(stages) > 1:
+            if rho >= 1.0 and w_min >= 1.0 and w_max >= 1.0:
+                logging.warning("SelfLift: rho=w_min=w_max=1 uses only the VAE anchor; upscaler_model is not used")
+            else:
+                lifter = sesqui_upscaler.make_lifter(upscaler_model, model.get_model_object("latent_format"))
         return (multistage_sample(model, positive, negative, vae, latent_image, sampler, sigmas, seed, cfg,
-                                  stages, rho, w_min, w_max, latent_upsample, model_hires=model_hires,
-                                  cfg_hires=None if cfg_hires < 0 else cfg_hires),)
+                                  stages, rho, w_min, w_max, latent_upsample, latent_lifter=lifter,
+                                  model_hires=model_hires, cfg_hires=None if cfg_hires < 0 else cfg_hires),)
 
 
 class SelfLift3StageH3Sampler:

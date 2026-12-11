@@ -21,7 +21,7 @@ def paired_lifts(z0_low, vae, out_hw, latent_mode="nearest", latent_lifter=None,
 
     z0_low: [B, C, T, h, w] video or [B, C, h, w] image clean latent prediction in the
     VAE's native latent space. latent_lifter: optional learned upsampler callable
-    (z0_low, out_hw) -> latent, used for the direct lift on MiniMax H3.
+    (z0_low, out_hw) -> latent, used for the direct lift (MiniMax H3 upscaler, SesquiLSR).
     need_lat/need_pix skip branches the correction weights would discard: rho=0 needs
     no pixel anchor, the pure anchor (rho=w=1) needs no direct lift.
     Returns (z_lat, z_pix) at the target resolution, None for skipped branches.
@@ -30,8 +30,11 @@ def paired_lifts(z0_low, vae, out_hw, latent_mode="nearest", latent_lifter=None,
     if z0_low.ndim == 4:  # image latent
         z_lat = None
         if need_lat:
-            z_lat = torch.nn.functional.interpolate(z0_low.float(), size=(H, W),
-                                                    mode="nearest" if latent_mode == "nearest" else "bilinear")
+            if latent_lifter is not None:
+                z_lat = latent_lifter(z0_low, (H, W))
+            else:
+                z_lat = torch.nn.functional.interpolate(z0_low.float(), size=(H, W),
+                                                        mode="nearest" if latent_mode == "nearest" else "bilinear")
         z_pix = None
         if need_pix:
             img = vae.decode(z0_low)  # [B, h*ratio, w*ratio, 3]
